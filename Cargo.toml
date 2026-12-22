@@ -1,0 +1,22 @@
+[package]
+name = "mailroom"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Sort a folder automatically with simple rules, a safe preview, and an undo log."
+license = "MIT"
+repository = "https://github.com/xmr1232/mailroom"
+readme = "README.md"
+keywords = ["files", "organizer", "automation", "downloads", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
