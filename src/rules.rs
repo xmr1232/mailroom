@@ -14,6 +14,8 @@
 use std::path::{Component, Path};
 use std::time::SystemTime;
 
+use crate::dates::civil_date_utc;
+
 /// Placeholders allowed in a destination folder.
 pub const PLACEHOLDERS: [&str; 5] = ["year", "month", "day", "stem", "ext"];
 
@@ -274,7 +276,7 @@ pub fn file_facts(file_name: &str, modified: Option<SystemTime>) -> FileFacts {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let (year, month, day) = match modified {
-        Some(time) => crate::organizer::civil_date_utc(time),
+        Some(time) => civil_date_utc(time),
         None => (1970, 1, 1),
     };
     FileFacts {

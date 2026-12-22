@@ -1,24 +1,24 @@
 //! Planning, applying, undoing and listing sorts.
 //!
-//! Every `sort` writes a run folder under `<state>/runs/<run-id>/journal.jsonl`.
-//! Each line records one move: where the file came from and where it went,
-//! including files sent to quarantine under `<state>/files/<run-id>/`.
-//! `undo` reads that journal and moves every file back. Entries are appended
-//! before each move (write-ahead), so an interrupted run can still be undone.
+//! This module decides what moves happen and in what order. The journal
+//! format, file lifecycle and state layout live in `journal.rs`; file moves
+//! and clash-free names live in `moves.rs`; UTC date helpers live in
+//! `dates.rs`.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use crate::dates::format_utc;
 use crate::error::{show, Error};
+use crate::journal::{
+    create_journal, create_run_dir, read_journal, remove_run_artifacts, run_files_dir,
+    run_journal_path, runs_dir, write_journal_atomic, write_journal_line, LogEntry,
+};
+use crate::moves::{mirror_path, move_file, resolve_destination, unique_dest};
 use crate::rules::{file_facts, RuleSet};
-
-const RUNS_DIR: &str = "runs";
-const FILES_DIR: &str = "files";
-const JOURNAL_NAME: &str = "journal.jsonl";
 
 /// One move that the rules ask for.
 #[derive(Debug, Clone)]
@@ -167,18 +167,6 @@ pub fn build_plan(
     Ok(plan)
 }
 
-/// One recorded move. Also the format of one journal line.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogEntry {
-    pub source: String,
-    pub destination: String,
-    pub size: u64,
-    #[serde(default)]
-    pub quarantined: bool,
-    #[serde(default)]
-    pub rule: usize,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct AppliedMove {
     pub file: String,
@@ -249,7 +237,7 @@ pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
         return Ok(nothing_outcome());
     }
 
-    let runs_dir = state.join(RUNS_DIR);
+    let runs_dir = runs_dir(state);
     fs::create_dir_all(&runs_dir).map_err(|e| {
         Error::io(
             format!("cannot create state folder '{}'", runs_dir.display()),
@@ -262,13 +250,7 @@ pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| stamp.clone());
-    let journal_path = run_dir.join(JOURNAL_NAME);
-    let mut journal = File::create(&journal_path).map_err(|e| {
-        Error::io(
-            format!("cannot create undo journal '{}'", journal_path.display()),
-            e,
-        )
-    })?;
+    let (journal_path, mut journal) = create_journal(&run_dir)?;
 
     let mut skipped: Vec<String> = Vec::new();
     let mut entries: Vec<LogEntry> = Vec::new();
@@ -293,12 +275,7 @@ pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
         };
 
         let destination = if item.quarantine {
-            let dest = unique_dest(
-                &state
-                    .join(FILES_DIR)
-                    .join(&run_id)
-                    .join(mirror_path(&item.source)),
-            );
+            let dest = unique_dest(&run_files_dir(state, &run_id).join(mirror_path(&item.source)));
             match dest.parent().map(fs::create_dir_all) {
                 Some(Err(e)) => {
                     skipped.push(format!(
@@ -369,8 +346,7 @@ pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
     drop(journal);
 
     if entries.is_empty() {
-        let _ = fs::remove_dir_all(&run_dir);
-        let _ = fs::remove_dir_all(state.join(FILES_DIR).join(&run_id));
+        remove_run_artifacts(&run_dir, state, &run_id);
         return Ok(ApplyOutcome {
             run_id,
             run_dir: None,
@@ -409,7 +385,7 @@ pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
 /// Undo never overwrites a file. If a file already exists at an original
 /// path, that entry stays in the run and the user can retry later.
 pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
-    let runs_dir = state.join(RUNS_DIR);
+    let runs_dir = runs_dir(state);
     let run_dir = match run_id {
         Some(id) => {
             let valid = !id.is_empty()
@@ -436,7 +412,7 @@ pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let journal_path = run_dir.join(JOURNAL_NAME);
+    let journal_path = run_journal_path(&run_dir);
     let (entries, unreadable) = read_journal(&journal_path)?;
 
     let mut restored = 0usize;
@@ -489,8 +465,7 @@ pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
 
     let completed = remaining.is_empty();
     if completed {
-        let _ = fs::remove_dir_all(&run_dir);
-        let _ = fs::remove_dir_all(state.join(FILES_DIR).join(&run_id));
+        remove_run_artifacts(&run_dir, state, &run_id);
     } else {
         write_journal_atomic(&journal_path, &remaining).map_err(|e| {
             Error::io(
@@ -514,7 +489,7 @@ pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
 
 /// List all undoable runs, oldest first.
 pub fn list_runs(state: &Path) -> Result<Vec<RunSummary>, Error> {
-    let runs_dir = state.join(RUNS_DIR);
+    let runs_dir = runs_dir(state);
     if !runs_dir.exists() {
         return Ok(Vec::new());
     }
@@ -527,7 +502,7 @@ pub fn list_runs(state: &Path) -> Result<Vec<RunSummary>, Error> {
     let mut runs = Vec::new();
     for entry in reader.flatten() {
         let dir = entry.path();
-        let journal = dir.join(JOURNAL_NAME);
+        let journal = run_journal_path(&dir);
         if !dir.is_dir() || !journal.is_file() {
             continue;
         }
@@ -550,7 +525,7 @@ fn latest_run_dir(runs_dir: &Path) -> Result<PathBuf, Error> {
     if let Ok(reader) = fs::read_dir(runs_dir) {
         for entry in reader.flatten() {
             let dir = entry.path();
-            if dir.is_dir() && dir.join(JOURNAL_NAME).is_file() {
+            if dir.is_dir() && run_journal_path(&dir).is_file() {
                 names.push(entry.file_name().to_string_lossy().to_string());
             }
         }
@@ -565,166 +540,6 @@ fn latest_run_dir(runs_dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// Read a journal. Returns the readable entries and the number of lines that
-/// could not be parsed (a torn line from a crash, or damage).
-fn read_journal(path: &Path) -> Result<(Vec<LogEntry>, usize), Error> {
-    let file = File::open(path)
-        .map_err(|e| Error::io(format!("cannot open undo journal '{}'", path.display()), e))?;
-    let mut entries = Vec::new();
-    let mut unreadable = 0usize;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<LogEntry>(line) {
-            Ok(entry) => entries.push(entry),
-            Err(_) => unreadable += 1,
-        }
-    }
-    Ok((entries, unreadable))
-}
-
-fn write_journal_line(journal: &mut File, entry: &LogEntry) -> io::Result<()> {
-    let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
-    line.push(b'\n');
-    journal.write_all(&line)?;
-    journal.flush()
-}
-
-fn write_journal_atomic(path: &Path, entries: &[LogEntry]) -> io::Result<()> {
-    let temp = path.with_extension("jsonl.tmp");
-    let mut data = Vec::new();
-    for entry in entries {
-        serde_json::to_writer(&mut data, entry).map_err(io::Error::other)?;
-        data.push(b'\n');
-    }
-    fs::write(&temp, data)?;
-    fs::rename(&temp, path)
-}
-
-/// Create a fresh run folder. `fs::create_dir` is atomic, so two runs started
-/// in the same second cannot share a folder.
-fn create_run_dir(runs_dir: &Path, stamp: &str) -> Result<PathBuf, Error> {
-    let mut suffix = 1u32;
-    loop {
-        let name = if suffix == 1 {
-            stamp.to_string()
-        } else {
-            format!("{stamp}-{suffix}")
-        };
-        let dir = runs_dir.join(name);
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                suffix += 1;
-                if suffix > 1000 {
-                    return Err(Error::user(format!(
-                        "too many undo runs exist for '{stamp}' in '{}'. Restore or remove old runs first.",
-                        runs_dir.display()
-                    )));
-                }
-            }
-            Err(e) => {
-                return Err(Error::io(
-                    format!("cannot create run folder '{}'", dir.display()),
-                    e,
-                ))
-            }
-        }
-    }
-}
-
-/// Pick a free destination inside `dest_dir`. Never overwrites: a second
-/// `report.pdf` becomes `report (1).pdf`.
-fn resolve_destination(dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
-    fs::create_dir_all(dest_dir)?;
-    let first = dest_dir.join(file_name);
-    if !first.exists() {
-        return Ok(first);
-    }
-    let path = Path::new(file_name);
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| file_name.to_string());
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-    for n in 1..10_000u32 {
-        let candidate_name = match &ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        };
-        let candidate = dest_dir.join(candidate_name);
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Ok(dest_dir.join(format!("{file_name}.new")))
-}
-
-fn unique_dest(dest: &Path) -> PathBuf {
-    if !dest.exists() {
-        return dest.to_path_buf();
-    }
-    let parent = dest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let name = dest
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    for n in 1..10_000u32 {
-        let candidate = parent.join(format!("{name}.{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!("{name}.new"))
-}
-
-/// Move one file. Uses rename when possible, otherwise copies, verifies the
-/// size, keeps the modification time, and removes the source.
-fn move_file(src: &Path, dst: &Path, modified: Option<SystemTime>) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-
-    // Rename can fail across volumes. Fall back to copy + verify + delete.
-    let mut part_name = dst.as_os_str().to_os_string();
-    part_name.push(".part");
-    let part = PathBuf::from(part_name);
-
-    let result = (|| -> io::Result<()> {
-        let copied = fs::copy(src, &part)?;
-        let original_len = fs::metadata(src)?.len();
-        let copied_len = fs::metadata(&part)?.len();
-        if copied != original_len || copied_len != original_len {
-            return Err(io::Error::other(format!(
-                "copied {copied_len} bytes but the original has {original_len} bytes"
-            )));
-        }
-        if let Some(time) = modified {
-            let _ = OpenOptions::new()
-                .write(true)
-                .open(&part)
-                .and_then(|file| file.set_modified(time));
-        }
-        fs::rename(&part, dst)?;
-        if let Err(e) = fs::remove_file(src) {
-            let _ = fs::remove_file(dst);
-            return Err(e);
-        }
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    result
-}
-
 /// Normalise a rendered folder: `/` separators, no empty parts, no `.` parts.
 fn normalize_relative(rendered: &str) -> String {
     rendered
@@ -735,104 +550,9 @@ fn normalize_relative(rendered: &str) -> String {
         .join("/")
 }
 
-/// Mirror an absolute path into a relative layout:
-/// `C:\Users\me\a.tmp` becomes `C/Users/me/a.tmp`.
-fn mirror_path(original: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in original.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(sanitize(&prefix.as_os_str().to_string_lossy())),
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => out.push("_up"),
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push("file");
-    }
-    out
-}
-
-fn sanitize(prefix: &str) -> String {
-    let cleaned: String = prefix
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "ROOT".to_string()
-    } else {
-        cleaned
-    }
-}
-
-/// Convert a time to `(run_id_stamp, iso_utc)`, for example
-/// `("20261222-101500Z", "2026-12-22T10:15:00Z")`.
-pub fn format_utc(time: SystemTime) -> (String, String) {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    (
-        format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}Z"),
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
-    )
-}
-
-/// UTC calendar date of a time.
-pub fn civil_date_utc(time: SystemTime) -> (u32, u32, u32) {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
-    (year as u32, month, day)
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
-pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn civil_dates_match_known_days() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
-        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
-        assert_eq!(civil_from_days(19_783), (2024, 3, 1));
-        assert_eq!(civil_from_days(20_712), (2026, 9, 16));
-    }
-
-    #[test]
-    fn utc_formatting_is_stable() {
-        let time = UNIX_EPOCH + Duration::from_secs(1_797_931_020);
-        let (stamp, iso) = format_utc(time);
-        assert_eq!(stamp, "20261222-091700Z");
-        assert_eq!(iso, "2026-12-22T09:17:00Z");
-        assert_eq!(civil_date_utc(time), (2026, 12, 22));
-    }
 
     #[test]
     fn relative_folders_are_normalised() {
@@ -841,30 +561,6 @@ mod tests {
         assert_eq!(normalize_relative("./Docs//Sub/"), "Docs/Sub");
         assert_eq!(normalize_relative("."), "");
         assert_eq!(normalize_relative("/"), "");
-    }
-
-    #[test]
-    fn resolve_destination_never_overwrites() {
-        let dir =
-            std::env::temp_dir().join(format!("mailroom-organizer-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("report.pdf"), b"first").unwrap();
-        fs::write(dir.join("report (1).pdf"), b"second").unwrap();
-
-        let next = resolve_destination(&dir, "report.pdf").unwrap();
-        assert_eq!(next.file_name().unwrap(), "report (2).pdf");
-        fs::write(&next, b"third").unwrap();
-        let fourth = resolve_destination(&dir, "report.pdf").unwrap();
-        assert_eq!(fourth.file_name().unwrap(), "report (3).pdf");
-
-        let no_ext = resolve_destination(&dir, "Makefile").unwrap();
-        assert_eq!(no_ext.file_name().unwrap(), "Makefile");
-        fs::write(&no_ext, b"x").unwrap();
-        let no_ext_again = resolve_destination(&dir, "Makefile").unwrap();
-        assert_eq!(no_ext_again.file_name().unwrap(), "Makefile (1)");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

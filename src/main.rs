@@ -2,7 +2,10 @@
 //! and an undo log.
 
 mod cli;
+mod dates;
 mod error;
+mod journal;
+mod moves;
 mod organizer;
 mod report;
 mod rules;

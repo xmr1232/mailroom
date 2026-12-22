@@ -331,7 +331,10 @@ src/
 ├── main.rs        command handlers, context resolution (folder + rules + state), watch loop
 ├── cli.rs         clap definitions, help text and examples
 ├── rules.rs       rule parser, wildcard matcher, placeholder templates, starter rules
-├── organizer.rs   plan builder, apply (journal + move), undo, run listing, date helpers
+├── organizer.rs   plan builder, apply, undo, run listing
+├── journal.rs     write-ahead undo journal, run folders, log entries
+├── moves.rs       collision-safe move, destination names, quarantine paths
+├── dates.rs       UTC date and time helpers (no date library)
 ├── report.rs      human-readable output and JSON for every command
 ├── style.rs       ANSI colors (respects NO_COLOR and pipes), size formatting
 └── error.rs       error type with context and actionable hints
