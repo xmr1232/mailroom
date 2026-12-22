@@ -54,13 +54,14 @@ pub fn check_json(plan: &Plan, rules_path: &Path) -> Result<String, serde_json::
     serde_json::to_string_pretty(&value)
 }
 
-pub fn sort_plan_json(plan: &Plan, status: &str) -> Result<String, serde_json::Error> {
+/// JSON for `sort --dry-run`: the full plan, with nothing changed on disk.
+pub fn sort_plan_json(plan: &Plan) -> Result<String, serde_json::Error> {
     let (count, bytes) = plan_totals(plan);
     let value = json!({
         "tool": TOOL,
         "version": VERSION,
         "command": "sort",
-        "status": status,
+        "status": "dry_run",
         "folder": show(&plan.folder),
         "files_to_move": count,
         "bytes_to_move": bytes,

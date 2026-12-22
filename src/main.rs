@@ -232,21 +232,24 @@ fn cmd_sort(args: SortArgs) -> Result<(), Error> {
     let state = state_dir(&args.state)?;
     let plan = organizer::build_plan(&folder, &rules, None, Some(&rules_path))?;
 
-    if plan.moves.is_empty() {
-        if args.json {
-            let text = report::sort_plan_json(&plan, "nothing_to_move").map_err(json_err)?;
-            return write_stdout(&format!("{text}\n"));
-        }
-        return print_plan_to_stdout(&plan, &rules_path, args.target.limit);
-    }
     if args.dry_run {
         if args.json {
-            let text = report::sort_plan_json(&plan, "dry_run").map_err(json_err)?;
+            let text = report::sort_plan_json(&plan).map_err(json_err)?;
             return write_stdout(&format!("{text}\n"));
         }
         print_plan_to_stdout(&plan, &rules_path, args.target.limit)?;
         println!("{}", style::dim("Dry run: nothing was moved."));
         return Ok(());
+    }
+    // `sort --json` always answers with the outcome shape, even for an empty
+    // plan, so scripts only have one schema to read.
+    if plan.moves.is_empty() {
+        if args.json {
+            let text =
+                report::sort_outcome_json(&organizer::nothing_outcome()).map_err(json_err)?;
+            return write_stdout(&format!("{text}\n"));
+        }
+        return print_plan_to_stdout(&plan, &rules_path, args.target.limit);
     }
     if args.json && !args.yes {
         return Err(Error::user(

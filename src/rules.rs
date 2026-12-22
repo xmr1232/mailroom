@@ -190,9 +190,11 @@ fn validate_template(template: &str, line_no: usize) -> Result<(), String> {
             _ => {}
         }
     }
+    // Check the first real folder name, so `./.mailroom/x` is caught too.
     let first = template
         .split(['/', '\\'])
-        .next()
+        .map(str::trim)
+        .find(|part| !part.is_empty() && *part != ".")
         .unwrap_or("")
         .to_ascii_lowercase();
     if first == ".mailroom" {
@@ -433,6 +435,10 @@ mod tests {
         let err = RuleSet::parse("*.pdf -> /etc/cron.d").unwrap_err();
         assert!(err.contains("relative folder"), "{err}");
         let err = RuleSet::parse("*.pdf -> .mailroom/state").unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+        let err = RuleSet::parse("*.pdf -> ./.mailroom/state").unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+        let err = RuleSet::parse("*.pdf -> ././.MAILROOM").unwrap_err();
         assert!(err.contains("reserved"), "{err}");
         let err = RuleSet::parse("*.pdf -> Docs/{bogus}").unwrap_err();
         assert!(err.contains("unknown placeholder"), "{err}");

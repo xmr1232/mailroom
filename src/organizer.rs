@@ -216,6 +216,20 @@ pub struct RunSummary {
     pub quarantined: usize,
 }
 
+/// Outcome for a plan with no moves. Keeps the JSON shape of `sort --json`
+/// identical whether or not the plan was empty.
+pub fn nothing_outcome() -> ApplyOutcome {
+    ApplyOutcome {
+        run_id: String::new(),
+        run_dir: None,
+        moved: 0,
+        quarantined: 0,
+        moved_bytes: 0,
+        moved_list: Vec::new(),
+        skipped: Vec::new(),
+    }
+}
+
 /// Default state folder: `<home>/.mailroom`.
 pub fn default_state_dir() -> Result<PathBuf, Error> {
     let home = std::env::var_os("USERPROFILE")
@@ -232,15 +246,7 @@ pub fn default_state_dir() -> Result<PathBuf, Error> {
 /// Apply every move in `plan` and record it in a new undoable run.
 pub fn apply(plan: &Plan, state: &Path) -> Result<ApplyOutcome, Error> {
     if plan.moves.is_empty() {
-        return Ok(ApplyOutcome {
-            run_id: String::new(),
-            run_dir: None,
-            moved: 0,
-            quarantined: 0,
-            moved_bytes: 0,
-            moved_list: Vec::new(),
-            skipped: Vec::new(),
-        });
+        return Ok(nothing_outcome());
     }
 
     let runs_dir = state.join(RUNS_DIR);
@@ -431,16 +437,32 @@ pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     let journal_path = run_dir.join(JOURNAL_NAME);
-    let entries = read_journal(&journal_path)?;
+    let (entries, unreadable) = read_journal(&journal_path)?;
 
     let mut restored = 0usize;
     let mut skipped: Vec<String> = Vec::new();
     let mut remaining: Vec<LogEntry> = Vec::new();
+    if unreadable > 0 {
+        skipped.push(format!(
+            "{unreadable} unreadable line{} in the undo journal were ignored",
+            if unreadable == 1 { "" } else { "s" }
+        ));
+    }
 
     for entry in entries {
         let destination = PathBuf::from(&entry.destination);
         let source = PathBuf::from(&entry.source);
-        if destination.exists() && !source.exists() {
+        if destination.exists() {
+            if source.exists() {
+                // Conflict: something new now lives at the original path.
+                skipped.push(format!(
+                    "{}: a file already exists there, so the moved file stays at {}",
+                    show(&source),
+                    show(&destination)
+                ));
+                remaining.push(entry);
+                continue;
+            }
             let modified = fs::metadata(&destination)
                 .ok()
                 .and_then(|meta| meta.modified().ok());
@@ -452,13 +474,11 @@ pub fn undo(state: &Path, run_id: Option<&str>) -> Result<UndoOutcome, Error> {
                 }
             }
         } else if source.exists() {
-            skipped.push(format!(
-                "{}: a file already exists there, so the moved file stays at {}",
-                show(&source),
-                show(&destination)
-            ));
-            remaining.push(entry);
+            // The move never happened: the process stopped after the journal
+            // entry was written but before the file moved. Nothing to restore,
+            // and this is not a conflict, so the entry leaves the run.
         } else {
+            // Neither path has the file; it was moved elsewhere by someone else.
             skipped.push(format!(
                 "{}: not restored because the moved file is no longer at {}",
                 show(&source),
@@ -511,7 +531,7 @@ pub fn list_runs(state: &Path) -> Result<Vec<RunSummary>, Error> {
         if !dir.is_dir() || !journal.is_file() {
             continue;
         }
-        let Ok(entries) = read_journal(&journal) else {
+        let Ok((entries, _)) = read_journal(&journal) else {
             continue;
         };
         runs.push(RunSummary {
@@ -545,22 +565,25 @@ fn latest_run_dir(runs_dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-fn read_journal(path: &Path) -> Result<Vec<LogEntry>, Error> {
+/// Read a journal. Returns the readable entries and the number of lines that
+/// could not be parsed (a torn line from a crash, or damage).
+fn read_journal(path: &Path) -> Result<(Vec<LogEntry>, usize), Error> {
     let file = File::open(path)
         .map_err(|e| Error::io(format!("cannot open undo journal '{}'", path.display()), e))?;
     let mut entries = Vec::new();
+    let mut unreadable = 0usize;
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        // A torn last line from a crash is ignored.
-        if let Ok(entry) = serde_json::from_str::<LogEntry>(line) {
-            entries.push(entry);
+        match serde_json::from_str::<LogEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => unreadable += 1,
         }
     }
-    Ok(entries)
+    Ok((entries, unreadable))
 }
 
 fn write_journal_line(journal: &mut File, entry: &LogEntry) -> io::Result<()> {

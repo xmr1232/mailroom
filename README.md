@@ -79,7 +79,7 @@ mailroom check --rules ~/rules/downloads.rules
 
 ## Demo
 
-Real terminal output from a small test folder, with `NO_COLOR=1` (colors are on by default in a terminal):
+Real terminal output from a small test folder, with `NO_COLOR=1` (colors are on by default in a terminal). Paths are shortened to `C:\Users\me\...`:
 
 ```text
 $ mailroom init
@@ -250,7 +250,7 @@ Every command supports `--json`. Example (`mailroom check --json`, shortened):
 }
 ```
 
-`sort --yes --json` returns `status`, `run_id`, `run_dir`, `files_moved`, `quarantined`, `bytes_moved`, the list of moves and anything skipped. `undo --json` returns `restored`, `remaining`, `completed` and `skipped`.
+`sort --dry-run --json` returns the plan with `status: "dry_run"`. `sort --yes --json` always returns the outcome shape, also when no file matches a rule: `status` is `"moved"` or `"nothing_moved"`, with `run_id`, `run_dir`, `files_moved`, `quarantined`, `bytes_moved`, `moved` and `skipped`. `undo --json` returns `restored`, `remaining`, `completed` and `skipped`.
 
 ## Watching a folder
 
@@ -281,7 +281,7 @@ To start it at login:
 1. Before each move, Mailroom appends the planned move to the run journal (a write-ahead log) and flushes it.
 2. It moves the file with a rename. Across drives it copies to a `.part` file, checks the byte count, keeps the modification time, renames, and only then removes the source.
 3. When the run ends, the journal is rewritten to contain only the moves that succeeded.
-4. `undo` reads the journal and moves files back in reverse order of risk: a file is only restored when it is still at its recorded destination and nothing exists at the original path. Conflicts and missing files are reported and left in the run, so you can fix the problem and run `undo <run-id>` again. When nothing is left, the run folder is removed.
+4. `undo` reads the journal and classifies each entry: a file that is still at its recorded destination is moved back when nothing exists at the original path; if a new file now sits at the original path, the entry is reported as a conflict and stays in the run, so you can fix the problem and run `undo <run-id>` again; an entry whose move never happened (the process stopped between the journal write and the rename) is dropped quietly and is never reported as a conflict; an entry whose file is no longer at the destination is reported and dropped. When no entries are left, the run folder is removed. Unreadable journal lines are reported as a warning.
 
 If Mailroom is killed in the middle of a sort, the journal still holds the entries written before the kill, and `undo` restores every file that actually moved. If Mailroom moves a file to a folder and you later move it somewhere else yourself, `undo` cannot follow it and says so.
 
@@ -363,12 +363,12 @@ cargo test
 cargo build --release --locked
 ```
 
-The suite has **36 tests**: 15 unit tests and 21 end-to-end tests that run the real binary against temporary folders.
+The suite has **37 tests**: 15 unit tests and 22 end-to-end tests that run the real binary against temporary folders.
 
-- Unit tests: rule parsing, every rejection case (missing `->`, absolute paths, `..`, drive letters, unknown placeholders, reserved folders, line numbers), wildcard matching, template rendering, keeper rules, date conversions, collision-safe names.
-- End-to-end tests: `init` and overwrite protection, `check` JSON and text, first-match-wins, `sort --yes` with nested folders and quarantine, modification-time preservation, refusal without a terminal and without `--yes`, `--dry-run`, name collisions (no overwrite), undo after a conflict, hidden files and folders, files already in place, rules file discovery from different working folders, `watch --once` with the settle delay, every error path (missing rules, missing folder, invalid rules, unknown run id, path traversal in a run id), and `--help`/`--version`.
+- Unit tests: rule parsing, every rejection case (missing `->`, absolute paths, `..`, drive letters, unknown placeholders, reserved folders, line numbers), wildcard matching, template rendering, date conversions, collision-safe names.
+- End-to-end tests: `init` and overwrite protection, `check` JSON and text, first-match-wins, `sort --yes` with nested folders and quarantine, modification-time preservation, refusal without a terminal and without `--yes`, `--dry-run`, one JSON shape for empty and non-empty `sort --json` outcomes, name collisions (no overwrite), undo after a conflict, undo from a hand-written interrupted journal (finished, stale, lost and torn entries), hidden files and folders, files already in place, rules file discovery from different working folders, `watch --once` with the settle delay, every error path (missing rules, missing folder, invalid rules, unknown run id, path traversal in a run id), and `--help`/`--version`.
 
-CI runs formatting, clippy, tests and a release build on Ubuntu, Windows and macOS for every push and pull request, and publishes release binaries for tags (`v*`).
+The GitHub Actions workflow (`.github/workflows/ci.yml`) is set up to run formatting, clippy, tests and a release build on Ubuntu, Windows and macOS for every push and pull request, and to build and attach release binaries when a `v*` tag is pushed. Tags are written so the workflow only adds assets and never replaces the hand-written release notes (`append_body`).
 
 ## Limitations
 
@@ -378,6 +378,7 @@ CI runs formatting, clippy, tests and a release build on Ubuntu, Windows and mac
 - Pattern matching is case-insensitive on every platform, which is friendly on Windows and macOS but differs from case-sensitive expectations on Linux.
 - Watch mode applies moves without a prompt (the confirmation would block a background process). Every pass is still undoable.
 - `undo` only restores files that are still at the destination recorded in the journal.
+- `undo` moves files back but leaves the empty folders that `sort` created. Remove them yourself if you do not need them.
 - Symlinks and Windows junctions are never followed or sorted.
 
 ## Roadmap

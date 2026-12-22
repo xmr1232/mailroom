@@ -98,4 +98,4 @@ jobs:
           files: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256
-          generate_release_notes: true
+          append_body: true

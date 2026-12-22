@@ -492,7 +492,13 @@ fn files_already_in_their_folder_are_not_moved_again() {
 
     let sorted = run(&sandbox, &["sort", "--yes", "--json"]);
     assert!(sorted.status.success(), "{}", stderr(&sorted));
-    assert_eq!(json(&sorted)["status"], "nothing_to_move");
+    let value = json(&sorted);
+    // An empty plan still answers with the outcome shape, so scripts read one schema.
+    assert_eq!(value["status"], "nothing_moved");
+    assert_eq!(value["files_moved"], 0);
+    assert!(value["run_id"].is_null());
+    assert!(value["moved"].as_array().unwrap().is_empty());
+    assert!(value["skipped"].as_array().unwrap().is_empty());
     assert!(sandbox.inbox().join("top.txt").is_file());
 }
 
@@ -666,7 +672,11 @@ fn empty_folder_reports_nothing_to_do() {
 
     let sort = run(&sandbox, &["sort", "--yes", "--json"]);
     assert!(sort.status.success(), "{}", stderr(&sort));
-    assert_eq!(json(&sort)["status"], "nothing_to_move");
+    let value = json(&sort);
+    assert_eq!(value["status"], "nothing_moved");
+    assert_eq!(value["files_moved"], 0);
+    assert!(value["run_id"].is_null());
+    assert!(value["moved"].as_array().unwrap().is_empty());
     let runs = run(&sandbox, &["runs", "--json"]);
     assert!(runs.status.success());
     assert_eq!(json(&runs).as_array().unwrap().len(), 0);
@@ -691,6 +701,89 @@ fn placeholder_errors_do_not_break_stem_or_ext_rendering() {
         move_for(&value, "archive.tar.gz")["destination"],
         "ByExt/gz"
     );
+}
+
+#[test]
+fn undo_recovers_an_interrupted_sort_and_drops_stale_journal_entries() {
+    let sandbox = Sandbox::new("stale-journal");
+    sandbox.rules("*.pdf -> Docs\n");
+    let moved = sandbox.write("a.pdf", b"a-content");
+    let stale = sandbox.write("b.pdf", b"b-content");
+    fs::create_dir_all(sandbox.inbox().join("Docs")).unwrap();
+    let moved_to = sandbox.inbox().join("Docs").join("a.pdf");
+    fs::rename(&moved, &moved_to).unwrap();
+
+    // Hand-written journal, as a killed `sort` would leave it:
+    //  1. a.pdf: entry written and the move finished (source is gone).
+    //  2. b.pdf: entry written, but the process stopped before moving it.
+    //  3. c.pdf: entry whose file has since been moved away by the user.
+    // Plus a torn last line, as a crash in the middle of a write leaves it.
+    let run_id = "20260101-000000Z";
+    let run_dir = sandbox.state().join("runs").join(run_id);
+    fs::create_dir_all(&run_dir).unwrap();
+    let entry = |source: &Path, destination: &Path| {
+        serde_json::json!({
+            "source": source.display().to_string(),
+            "destination": destination.display().to_string(),
+            "size": 9,
+            "quarantined": false,
+            "rule": 1,
+        })
+        .to_string()
+    };
+    let journal = [
+        entry(&moved, &moved_to),
+        entry(&stale, &sandbox.inbox().join("Docs").join("b.pdf")),
+        entry(
+            &sandbox.inbox().join("c.pdf"),
+            &sandbox.inbox().join("Docs").join("c.pdf"),
+        ),
+        "{\"source\": \"torn line".to_string(),
+    ]
+    .join("\n");
+    fs::write(run_dir.join("journal.jsonl"), journal).unwrap();
+
+    let undo = run(&sandbox, &["undo", "--json"]);
+    assert!(undo.status.success(), "{}", stderr(&undo));
+    let value = json(&undo);
+    assert_eq!(value["restored"], 1);
+    assert_eq!(value["remaining"], 0);
+    assert_eq!(value["completed"], true);
+
+    let skipped: Vec<String> = value["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_string())
+        .collect();
+    // A move that never happened must not be reported as a conflict.
+    assert!(
+        !skipped.iter().any(|line| line.contains("already exists")),
+        "stale entry was reported as a conflict: {skipped:?}"
+    );
+    assert!(
+        skipped.iter().any(|line| line.contains("unreadable line")),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped.iter().any(|line| line.contains("no longer at")),
+        "{skipped:?}"
+    );
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+
+    // The moved file is back, the untouched file never left, the run is gone.
+    assert_eq!(
+        fs::read(sandbox.inbox().join("a.pdf")).unwrap(),
+        b"a-content"
+    );
+    assert_eq!(
+        fs::read(sandbox.inbox().join("b.pdf")).unwrap(),
+        b"b-content"
+    );
+    assert!(!moved_to.exists());
+    assert!(!run_dir.exists());
+    let runs = run(&sandbox, &["runs", "--json"]);
+    assert_eq!(json(&runs).as_array().unwrap().len(), 0);
 }
 
 #[test]
